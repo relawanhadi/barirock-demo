@@ -24,12 +24,18 @@ using UpdateFn = void (*)(void*);
 UpdateFn gOriginal = nullptr;
 void* gTarget = nullptr;
 
-struct Module { uintptr_t base = 0; bool buildMatches = false; };
+struct Module {
+    uintptr_t base = 0;
+    bool buildMatches = false;
+    char path[512] = "";
+    char buildId[129] = "none found";
+};
 
 int findGame(dl_phdr_info* info, size_t, void* out) {
     if (!info->dlpi_name || !std::strstr(info->dlpi_name, "libminecraftpe.so")) return 0;
     auto* module = static_cast<Module*>(out);
     module->base = info->dlpi_addr;
+    std::snprintf(module->path, sizeof(module->path), "%s", info->dlpi_name);
     for (int i = 0; i < info->dlpi_phnum; ++i) {
         const auto& ph = info->dlpi_phdr[i];
         if (ph.p_type != PT_NOTE) continue;
@@ -38,10 +44,10 @@ int findGame(dl_phdr_info* info, size_t, void* out) {
         while (p + sizeof(Elf64_Nhdr) <= end) {
             const auto* note = reinterpret_cast<const Elf64_Nhdr*>(p);
             const uint8_t* desc = p + sizeof(Elf64_Nhdr) + ((note->n_namesz + 3) & ~3u);
-            if (note->n_type == NT_GNU_BUILD_ID && note->n_descsz == 20) {
-                char hex[41];
-                for (int b = 0; b < 20; ++b) std::snprintf(hex + b * 2, 3, "%02x", desc[b]);
-                module->buildMatches = std::strcmp(hex, kBuildId) == 0;
+            if (note->n_type == NT_GNU_BUILD_ID && note->n_descsz <= 64) {
+                for (uint32_t b = 0; b < note->n_descsz; ++b)
+                    std::snprintf(module->buildId + b * 2, 3, "%02x", desc[b]);
+                module->buildMatches = std::strcmp(module->buildId, kBuildId) == 0;
             }
             p = desc + ((note->n_descsz + 3) & ~3u);
         }
@@ -68,6 +74,12 @@ bool installProbe() {
     Module game;
     dl_iterate_phdr(findGame, &game);
     if (!game.base) { LOG("libminecraftpe.so is not loaded"); return false; }
+    LOG("game path: %s", game.path);
+    LOG("loaded BuildId:   %s", game.buildId);
+    LOG("expected BuildId: %s", kBuildId);
+    LOG("prologue at offset matches: %s",
+        std::memcmp(reinterpret_cast<void*>(game.base + kUpdateOffset), kPrologue,
+                    sizeof(kPrologue)) == 0 ? "yes" : "no");
     if (!game.buildMatches) { LOG("wrong BuildId, not hooking"); return false; }
 
     void* target = reinterpret_cast<void*>(game.base + kUpdateOffset);
