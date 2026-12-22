@@ -19,10 +19,12 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: "16.0"
 
       - name: Install Android build tools
         run: |
-          sdkmanager "platforms;android-28" "ndk;28.2.13676358"
+          sdkmanager "platform-tools" "platforms;android-28" "ndk;28.2.13676358"
           sudo apt-get update
           sudo apt-get install -y ninja-build
 
