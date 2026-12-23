@@ -4,6 +4,7 @@
 #include <elf.h>
 #include <link.h>
 #include <pl/memory/Hook.hpp>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -11,6 +12,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <string>
+#include <thread>
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "BotProbe", __VA_ARGS__)
 
@@ -55,6 +59,19 @@ int findGame(dl_phdr_info* info, size_t, void* out) {
     return 1;
 }
 
+// Copies the loaded library once so that the exact same build can be analyzed.
+void dumpGame(std::string source) {
+    const char* dir = "/sdcard/Android/data/org.levimc.launcher/files";
+    mkdir(dir, 0770);
+    const std::string out = std::string(dir) + "/libminecraftpe_loaded.so";
+    std::ifstream in(source, std::ios::binary);
+    std::ofstream dst(out, std::ios::binary | std::ios::trunc);
+    if (in && dst && (dst << in.rdbuf()) && dst.flush())
+        LOG("copy finished: %s", out.c_str());
+    else
+        LOG("copy failed: %s", out.c_str());
+}
+
 void updateDetour(void* self) {
     gOriginal(self);
 
@@ -80,7 +97,11 @@ bool installProbe() {
     LOG("prologue at offset matches: %s",
         std::memcmp(reinterpret_cast<void*>(game.base + kUpdateOffset), kPrologue,
                     sizeof(kPrologue)) == 0 ? "yes" : "no");
-    if (!game.buildMatches) { LOG("wrong BuildId, not hooking"); return false; }
+    if (!game.buildMatches) {
+        LOG("wrong BuildId, not hooking; copying the loaded library");
+        std::thread(dumpGame, std::string(game.path)).detach();
+        return false;
+    }
 
     void* target = reinterpret_cast<void*>(game.base + kUpdateOffset);
     if (std::memcmp(target, kPrologue, sizeof(kPrologue)) != 0) {
