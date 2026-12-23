@@ -128,6 +128,7 @@ constexpr uintptr_t kGameModeInPlayer = 0xa20;
 constexpr uintptr_t kGameModeTableOffset = 0x13e45e28;   // table whose methods get logged
 constexpr uintptr_t kCreativeDestroyOffset = 0xf9c2fb0;  // sends the action, then destroys
 constexpr uintptr_t kMarkBreakingOffset = 0xfc41c74;     // sets player+0xaa2, as the game does
+constexpr uintptr_t kModeCheckOffset = 0xf5b290c;        // branch test in the break code (creative?)
 
 enum class Mode { Idle, Goto, Search, Walk, Break };
 Mode gMode = Mode::Idle;
@@ -136,7 +137,7 @@ std::vector<Pos> gPath;
 size_t gStep = 0;
 Pos gTarget{};
 std::set<Pos> gSkip;
-int gBreakTicks = 0, gMined = 0;
+int gBreakTicks = 0, gMined = 0, gFlagKept = 0;
 void* gRegion = nullptr;
 
 constexpr int kSearchRadius = 64, kBelow = 16, kAbove = 24, kPerTick = 20000;
@@ -330,6 +331,11 @@ void breakTick(uintptr_t actor, const float* eye, uintptr_t rotation) {
         ok = reinterpret_cast<Start>(methods[2])(mode, &gTarget, face, &destroyed);
         LOG("start breaking: %d", ok);
     } else {
+        // Set the flag in the same instant as the call, so nothing can clear it in between.
+        uint8_t before = 0;
+        readAt(actor + 0xaa2, before);
+        if (before) ++gFlagKept;
+        reinterpret_cast<void (*)(uintptr_t)>(gGameStart + kMarkBreakingOffset)(actor);
         ok = reinterpret_cast<Continue>(methods[4])(mode, &gTarget, face, eye, &destroyed);
     }
     if (ok) reinterpret_cast<void (*)(uintptr_t)>(gGameStart + kMarkBreakingOffset)(actor);
@@ -349,7 +355,11 @@ void breakTick(uintptr_t actor, const float* eye, uintptr_t rotation) {
     } else if (gBreakTicks % 10 == 0) {
         float progress = 0;
         readAt(mode + 0x24, progress);
-        LOG("breaking: progress=%.2f", progress);
+        Pos stored{};
+        readAt(mode + 0x10, stored);
+        const bool branch = reinterpret_cast<bool (*)(uintptr_t)>(gGameStart + kModeCheckOffset)(actor);
+        LOG("breaking: progress=%.2f ok=%d flagKept=%d/%d modeCheck=%d stored=%d %d %d", progress, ok,
+            gFlagKept, gBreakTicks - 1, branch, stored.x, stored.y, stored.z);
     }
 }
 
@@ -429,6 +439,7 @@ void botTick() {
             startSearch();
         } else if (++gStep >= gPath.size()) {
             gBreakTicks = 0;
+            gFlagKept = 0;
             gMode = Mode::Break;
         }
     } else {
@@ -588,6 +599,6 @@ bool installProbe() {
     }
     gUpdateTarget = update;
     installTraces();
-    LOG("stage 6c hooks installed");
+    LOG("stage 6d hooks installed");
     return true;
 }
