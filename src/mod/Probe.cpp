@@ -1,10 +1,12 @@
-// Stage 2c probe (read-only): captures the local player with no item drop, then logs its state.
+// Stage 3: walks to a target. Writes velocity and yaw, so use only in a test world.
+// Command: adb shell setprop debug.bot.cmd "'goto <x> <z>'"   or   "stop"
 // Same interface as before: installProbe() from enable(), removeProbe() from disable().
 #include <android/log.h>
 #include <elf.h>
 #include <link.h>
 #include <pl/memory/Hook.hpp>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -13,6 +15,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+
+#include "Walker.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "BotProbe", __VA_ARGS__)
 
@@ -120,19 +124,70 @@ void logPlayer() {
     haveLast = true;
     LOG("actor=%p cat=0x%x pos=(%.2f %.2f %.2f) delta=(%.3f %.3f %.3f) measured=%.2f blocks/s",
         reinterpret_cast<void*>(gPlayer), category, v[0], v[1], v[2], v[6], v[7], v[8], moved);
+}
 
-    // Unverified guesses from the usual Bedrock layout: hitbox at +0x238, rotation at +0x240.
-    uintptr_t boxPtr = 0, rotPtr = 0, vtable = 0;
-    float box[6]{}, rot[2]{};
-    if (safeRead(gPlayer + 0x238, &boxPtr, 8) && safeRead(boxPtr, box, sizeof(box)))
-        LOG("  box min=(%.2f %.2f %.2f) max=(%.2f %.2f %.2f)", box[0], box[1], box[2], box[3], box[4], box[5]);
-    if (safeRead(gPlayer + 0x240, &rotPtr, 8) && safeRead(rotPtr, rot, sizeof(rot)))
-        LOG("  rot=(%.1f %.1f)", rot[0], rot[1]);
-    if (safeRead(gPlayer, &vtable, 8))
-        LOG("  vtable offset=0x%llx", static_cast<unsigned long long>(untag(vtable) - gGameStart));
+bool safeWrite(uintptr_t address, const void* in, size_t size) {
+    iovec local{const_cast<void*>(in), size};
+    iovec remote{reinterpret_cast<void*>(address & 0x00ffffffffffffffULL), size};
+    return syscall(SYS_process_vm_writev, getpid(), &local, 1, &remote, 1, 0) ==
+           static_cast<long>(size);
+}
+
+Walker gWalker;
+
+// Runs before the game's update, at most once per 50 ms.
+void botTick() {
+    static auto last = std::chrono::steady_clock::now();
+    static auto lastPlayerTick = last;
+    static uint32_t seenCalls = 0;
+    static char lastCommand[PROP_VALUE_MAX] = "";
+    static bool primed = false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::milliseconds(50)) return;
+    last = now;
+
+    const uint32_t calls = __atomic_load_n(&gBotCalls, __ATOMIC_RELAXED);
+    if (calls != seenCalls) { seenCalls = calls; lastPlayerTick = now; }
+
+    char command[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.bot.cmd", command);
+    if (!primed) { std::strcpy(lastCommand, command); primed = true; }  // ignore a leftover command
+    if (std::strcmp(command, lastCommand) != 0) {
+        std::strcpy(lastCommand, command);
+        float x = 0, z = 0;
+        if (std::sscanf(command, "goto %f %f", &x, &z) == 2) { gWalker.start(x, z); LOG("walking to %.1f %.1f", x, z); }
+        else { gWalker.stop(); LOG("stopped"); }
+    }
+    if (!gWalker.active) return;
+
+    // Paused or left the world: the player's method stops running.
+    if (now - lastPlayerTick > std::chrono::milliseconds(300)) { gWalker.stop(); LOG("stopped: no player ticks"); return; }
+
+    const auto actor = reinterpret_cast<uintptr_t>(__atomic_load_n(&gBotTickPlayer, __ATOMIC_RELAXED));
+    float v[9];
+    uint32_t category = 0;
+    uintptr_t state = 0, rotation = 0;
+    if (!actor || !readActor(actor, v, category) || !safeRead(actor + 0x230, &state, 8) ||
+        !safeRead(actor + 0x240, &rotation, 8)) {
+        gWalker.stop(); LOG("stopped: player not readable"); return;
+    }
+    const bool onGround = std::fabs(v[7] + 0.0784f) < 0.01f;
+    const auto out = gWalker.tick(v[0], v[2], onGround);
+    if (out.stopped) {
+        const float zero = 0;
+        safeWrite(state + 0x18, &zero, 4);
+        safeWrite(state + 0x20, &zero, 4);
+        LOG("%s at %.2f %.2f %.2f", out.stopped, v[0], v[1], v[2]);
+        return;
+    }
+    safeWrite(state + 0x18, &out.vx, 4);
+    safeWrite(state + 0x20, &out.vz, 4);
+    if (out.jump) { const float up = 0.42f; safeWrite(state + 0x1c, &up, 4); }
+    safeWrite(rotation + 4, &out.yaw, 4);
 }
 
 void updateDetour(void* self) {
+    botTick();
     gUpdateOriginal(self);
     logPlayer();
 }
@@ -208,6 +263,6 @@ bool installProbe() {
         return false;
     }
     gUpdateTarget = update;
-    LOG("stage 2c hooks installed");
+    LOG("stage 3 hooks installed");
     return true;
 }
