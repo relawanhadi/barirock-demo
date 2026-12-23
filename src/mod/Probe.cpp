@@ -19,8 +19,8 @@
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "BotProbe", __VA_ARGS__)
 
 namespace {
-constexpr uintptr_t kUpdateOffset = 0x8fd8198;
-constexpr char kBuildId[] = "c49cfa3e05869104c8915406b8865945b9d9c8a7";
+constexpr uintptr_t kUpdateOffset = 0x8ffd838;
+constexpr char kBuildId[] = "fe42af0577971740c92ff18cd32978ef4287d824";
 constexpr uint8_t kPrologue[] = {0xff, 0x43, 0x02, 0xd1, 0xfd, 0x7b, 0x05, 0xa9,
                                  0xf7, 0x33, 0x00, 0xf9, 0xf6, 0x57, 0x07, 0xa9};
 
