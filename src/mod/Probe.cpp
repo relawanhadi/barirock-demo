@@ -1,5 +1,5 @@
-// Stage 5: walks to a target by writing the movement inputs. Use only in a test world.
-// Command: adb shell setprop debug.bot.cmd "'goto <x> <z>'"   or   "stop"
+// Stage 6: walking and mining. Use only in a test world.
+// Commands: adb shell setprop debug.bot.cmd "'goto <x> <z>'" | "'mine <block_name>'" | "stop"
 #include <android/log.h>
 #include <elf.h>
 #include <link.h>
@@ -14,7 +14,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
 
+#include "Pathfinder.h"
 #include "Walker.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "BotProbe", __VA_ARGS__)
@@ -119,110 +124,308 @@ void applyInput(uintptr_t actor, float left, float forward, bool jump) {
     }
 }
 
+constexpr uintptr_t kRegionGetterOffset = 0xf585cfc;    // BlockSource of an actor
+constexpr uintptr_t kGameModeVtableOffset = 0x13e45e28;
+constexpr uintptr_t kGameModeInPlayer = 0xa20;
+
+enum class Mode { Idle, Goto, Search, Walk, Break };
+Mode gMode = Mode::Idle;
+std::string gWanted;
+std::vector<Pos> gPath;
+size_t gStep = 0;
+Pos gTarget{};
+std::set<Pos> gSkip;
+int gBreakTicks = 0, gMined = 0;
+void* gRegion = nullptr;
+
+// ---- blocks ----
+std::map<const void*, std::string> gNames;
+int gLegacyAt = -1, gNameAt = -1;  // found at run time: block -> *(+gLegacyAt) -> string at +gNameAt
+
+// Reads a libc++ string that starts with "minecraft:".
+bool readName(uintptr_t at, std::string& out) {
+    unsigned char raw[24];
+    if (!safeRead(at, raw, sizeof(raw))) return false;
+    char text[96]{};
+    size_t size = 0;
+    if (raw[0] & 1) {
+        uint64_t length = 0, data = 0;
+        std::memcpy(&length, raw + 8, 8);
+        std::memcpy(&data, raw + 16, 8);
+        if (length < 11 || length >= sizeof(text) || !safeRead(data, text, length)) return false;
+        size = length;
+    } else {
+        size = raw[0] >> 1;
+        if (size < 11 || size > 22) return false;
+        std::memcpy(text, raw + 1, size);
+    }
+    if (std::strncmp(text, "minecraft:", 10) != 0) return false;
+    out.assign(text + 10, size - 10);
+    return true;
+}
+
+std::string blockName(const void* block) {
+    const auto known = gNames.find(block);
+    if (known != gNames.end()) return known->second;
+    const auto at = reinterpret_cast<uintptr_t>(block);
+    std::string name;
+    uintptr_t legacy = 0;
+    if (gNameAt >= 0) {
+        if (readAt(at + gLegacyAt, legacy)) readName(legacy + gNameAt, name);
+    } else {
+        for (int i = 0; i < 0x100 && name.empty(); i += 8) {
+            if (!readAt(at + i, legacy) || legacy < 0x10000) continue;
+            for (int j = 0; j < 0x180; j += 8)
+                if (readName(legacy + j, name)) {
+                    gLegacyAt = i;
+                    gNameAt = j;
+                    LOG("block names: block+0x%x then +0x%x", i, j);
+                    break;
+                }
+        }
+    }
+    if (!name.empty()) gNames[block] = name;
+    return name;
+}
+
+std::string nameAt(Pos p) {
+    using GetBlock = const void* (*)(void*, const Pos*);
+    auto** table = *reinterpret_cast<void***>(gRegion);
+    return blockName(reinterpret_cast<GetBlock>(table[2])(gRegion, &p));
+}
+
+bool isHazard(const std::string& n) {
+    return n == "lava" || n == "flowing_lava" || n == "water" || n == "flowing_water" || n == "fire" ||
+           n == "soul_fire" || n == "cactus" || n == "magma" || n == "powder_snow" || n == "sweet_berry_bush";
+}
+bool isPassable(const std::string& n) {
+    return n == "air" || n == "short_grass" || n == "tall_grass" || n == "fern" || n == "large_fern" ||
+           n == "dandelion" || n == "poppy" || n == "snow_layer" || n == "deadbush" || n == "torch";
+}
+
+// ---- mining ----
+float distanceToBlock(const float* eye, Pos p) {
+    const float dx = p.x + 0.5f - eye[0], dy = p.y + 0.5f - eye[1], dz = p.z + 0.5f - eye[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+// Picks the nearest wanted block that has a path to a spot within reach.
+bool search(const float* eye) {
+    const Pos feet{static_cast<int>(std::floor(eye[0])), static_cast<int>(std::floor(eye[1] - 1.5f)),
+                   static_cast<int>(std::floor(eye[2]))};
+    std::vector<std::pair<float, Pos>> found;
+    for (int dx = -12; dx <= 12; ++dx)
+        for (int dy = -3; dy <= 5; ++dy)
+            for (int dz = -12; dz <= 12; ++dz) {
+                const Pos p{feet.x + dx, feet.y + dy, feet.z + dz};
+                if (!gSkip.count(p) && nameAt(p) == gWanted) found.push_back({distanceToBlock(eye, p), p});
+            }
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    LOG("%zu %s nearby; block under you: %s", found.size(), gWanted.c_str(),
+        nameAt({feet.x, feet.y - 1, feet.z}).c_str());
+
+    auto solid = [](Pos p) { return !isPassable(nameAt(p)); };
+    auto hazard = [](Pos p) { return isHazard(nameAt(p)); };
+    int attempts = 0;
+    for (size_t i = 0; i < found.size() && i < 8; ++i) {
+        const Pos t = found[i].second;
+        std::vector<std::pair<float, Pos>> spots;
+        for (int dx = -3; dx <= 3; ++dx)
+            for (int dy = -3; dy <= 1; ++dy)
+                for (int dz = -3; dz <= 3; ++dz) {
+                    const Pos s{t.x + dx, t.y + dy, t.z + dz};
+                    const float head[3] = {s.x + 0.5f, s.y + 1.62f, s.z + 0.5f};
+                    // Never stand in or directly on the block being broken.
+                    if ((!dx && !dz) || distanceToBlock(head, t) > 4.0f) continue;
+                    if (solid(s) || solid({s.x, s.y + 1, s.z}) || !solid({s.x, s.y - 1, s.z})) continue;
+                    spots.push_back({distanceToBlock(eye, s), s});
+                }
+        std::sort(spots.begin(), spots.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t k = 0; k < spots.size() && k < 3 && attempts < 12; ++k, ++attempts) {
+            gPath = findPath(feet, spots[k].second, solid, 3000, hazard);
+            if (gPath.empty()) continue;
+            gTarget = t;
+            gStep = 0;
+            gWalker.active = false;
+            LOG("target %d %d %d, path of %zu steps", t.x, t.y, t.z, gPath.size());
+            return true;
+        }
+        gSkip.insert(t);
+    }
+    return false;
+}
+
 void release(const char* reason) {
     if (gHolding && gActor) applyInput(gActor, 0, 0, false);
     gHolding = false;
     gWalker.stop();
+    gMode = Mode::Idle;
     LOG("%s", reason);
 }
 
-// Read-only: looks in the player for an object that points back to it, as a GameMode does.
-void searchGameMode(uintptr_t actor) {
-    int found = 0;
-    for (uintptr_t off = 0x20; off < 0x1400 && found < 10; off += 8) {
-        uintptr_t object = 0, vtable = 0, owner = 0;
-        if (!readAt(actor + off, object) || !readAt(object, vtable) || !inGame(vtable) ||
-            !readAt(object + 8, owner) || owner != actor)
-            continue;
-        ++found;
-        LOG("back-pointer object: player+0x%llx vtable offset=0x%llx",
-            static_cast<unsigned long long>(off),
-            static_cast<unsigned long long>(untag(vtable) - gGameStart));
-    }
-    LOG("game mode search done, %d object(s)", found);
-}
-
-// Runs once per game tick, after the local player's own method.
-void botTick(uintptr_t actor) {
-    static char lastCommand[PROP_VALUE_MAX] = "";
-    static bool primed = false;
-    static int ticks = 0;
-    if (actor != gActor) searchGameMode(actor);
-    gActor = actor;
-    gLastTick = std::chrono::steady_clock::now();
-
-    char command[PROP_VALUE_MAX] = "";
-    __system_property_get("debug.bot.cmd", command);
-    if (!primed) { std::strcpy(lastCommand, command); primed = true; }  // ignore a leftover command
-    if (std::strcmp(command, lastCommand) != 0) {
-        std::strcpy(lastCommand, command);
-        float x = 0, z = 0;
-        if (std::sscanf(command, "goto %f %f", &x, &z) == 2) {
-            gWalker.start(x, z);
-            gWrites = gOverwritten = 0;
-            LOG("walking to %.1f %.1f", x, z);
-        } else {
-            release("stopped");
-        }
-    }
-    if (!gWalker.active) return;
-
-    uintptr_t state = 0, rotation = 0;
-    float pos[3]{}, yaw = 0;
-    if (!readAt(actor + 0x230, state) || !readAt(actor + 0x240, rotation) ||
-        !safeRead(state, pos, sizeof(pos)) || !readAt(rotation + 4, yaw)) {
-        release("stopped: player not readable");
-        return;
-    }
-    const auto out = gWalker.tick(pos[0], pos[2]);
-    if (out.stopped) { release(out.stopped); return; }
-
-    // World direction to camera-relative input. Yaw 0 faces +Z, and +x input is left.
+// Turns one walker step into held input, relative to the camera.
+void hold(uintptr_t actor, const Walker::Output& out, float yaw, bool jump) {
     const float length = std::hypot(out.vx, out.vz), r = yaw / 57.29578f;
     const float dx = out.vx / length, dz = out.vz / length;
     gForward = -std::sin(r) * dx + std::cos(r) * dz;
     gLeft = std::cos(r) * dx + std::sin(r) * dz;
-    gJump = out.jump;
+    gJump = jump || out.jump;
     gHolding = true;
     applyInput(actor, gLeft, gForward, gJump);
-    if (++ticks % 20 == 0)
-        LOG("pos=%.2f %.2f %.2f input=(%.2f %.2f) overwritten %d/%d", pos[0], pos[1], pos[2],
-            gLeft, gForward, gOverwritten, gWrites);
 }
 
-// Re-applies the held input before each frame's update, and counts how often the game reset it.
-void holdInput() {
-    if (!gHolding) return;
-    if (std::chrono::steady_clock::now() - gLastTick > std::chrono::milliseconds(300)) {
-        gHolding = false;  // paused or left the world: do not touch the old pointer
-        gWalker.stop();
-        LOG("stopped: no player ticks");
+void breakTick(uintptr_t actor, const float* eye, uintptr_t rotation) {
+    uintptr_t mode = 0, table = 0, owner = 0;
+    if (!readAt(actor + kGameModeInPlayer, mode) || !readAt(mode, table) || !readAt(mode + 8, owner) ||
+        untag(table) - gGameStart != kGameModeVtableOffset || owner != actor) {
+        release("stopped: game mode not found");
         return;
     }
-    uint32_t index = 0;
-    const uintptr_t page = findComponent(gActor, 0x018b1887, index);
-    float current = 0;
-    if (page && index == 0 && readAt(page + 0x08, current)) {
-        ++gWrites;
-        if (current != gForward) ++gOverwritten;
+    auto** methods = reinterpret_cast<void**>(table);
+    using Start = bool (*)(uintptr_t, const Pos*, uint8_t, bool*);
+    using Continue = bool (*)(uintptr_t, const Pos*, uint8_t, const float*, bool*);
+    using Stop = void (*)(uintptr_t, const Pos*);
+
+    const float dx = gTarget.x + 0.5f - eye[0], dy = gTarget.y + 0.5f - eye[1], dz = gTarget.z + 0.5f - eye[2];
+    const float look[2] = {-std::atan2(dy, std::hypot(dx, dz)) * 57.29578f, std::atan2(-dx, dz) * 57.29578f};
+    safeWrite(rotation, look, sizeof(look));
+    // Block face turned towards the player: 0 down, 1 up, 2 -z, 3 +z, 4 -x, 5 +x.
+    uint8_t face = std::fabs(dy) > std::fabs(dx) && std::fabs(dy) > std::fabs(dz) ? (dy > 0 ? 0 : 1)
+                   : std::fabs(dx) > std::fabs(dz)                                ? (dx > 0 ? 4 : 5)
+                                                                                  : (dz > 0 ? 2 : 3);
+    bool destroyed = false;
+    if (gBreakTicks == 0) {
+        const bool ok = reinterpret_cast<Start>(methods[2])(mode, &gTarget, face, &destroyed);
+        LOG("start breaking: %d", ok);
+    } else {
+        reinterpret_cast<Continue>(methods[4])(mode, &gTarget, face, eye, &destroyed);
     }
-    applyInput(gActor, gLeft, gForward, gJump);
+    ++gBreakTicks;
+
+    if (nameAt(gTarget) != gWanted) {
+        reinterpret_cast<Stop>(methods[5])(mode, &gTarget);
+        LOG("broke %d %d %d (total %d)", gTarget.x, gTarget.y, gTarget.z, ++gMined);
+        gMode = Mode::Search;
+    } else if (gBreakTicks % 20 == 0) {
+        float progress = 0;
+        uint8_t flag = 0;
+        readAt(mode + 0x24, progress);
+        readAt(actor + 0xaa2, flag);
+        LOG("breaking: progress=%.2f flag=%u", progress, flag);
+        if (gBreakTicks >= 200) {
+            reinterpret_cast<Stop>(methods[5])(mode, &gTarget);
+            gSkip.insert(gTarget);
+            gMode = Mode::Search;
+        }
+    }
+}
+
+void readCommand() {
+    static char last[PROP_VALUE_MAX] = "";
+    static bool primed = false;
+    char command[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.bot.cmd", command);
+    if (!primed) { std::strcpy(last, command); primed = true; }  // ignore a leftover command
+    if (std::strcmp(command, last) == 0) return;
+    std::strcpy(last, command);
+
+    release("new command");
+    float x = 0, z = 0;
+    char name[64] = "";
+    if (std::sscanf(command, "goto %f %f", &x, &z) == 2) {
+        gWalker.start(x, z);
+        gMode = Mode::Goto;
+    } else if (std::sscanf(command, "mine %63s", name) == 1) {
+        gWanted = std::strncmp(name, "minecraft:", 10) == 0 ? name + 10 : name;
+        gSkip.clear();
+        gMined = 0;
+        gMode = Mode::Search;
+    }
+}
+
+// At most 20 times a second, after the game's update, so no game system is mid-loop.
+void botTick() {
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::milliseconds(50)) return;
+    last = now;
+    // Paused or left the world: do not touch the old pointer.
+    if (!gActor || now - gLastTick > std::chrono::milliseconds(300)) {
+        if (gMode != Mode::Idle) { gHolding = false; gWalker.stop(); gMode = Mode::Idle; LOG("stopped: no player ticks"); }
+        return;
+    }
+    readCommand();
+    if (gMode == Mode::Idle) return;
+
+    const uintptr_t actor = gActor;
+    uintptr_t state = 0, rotation = 0;
+    float eye[3]{}, yaw = 0;
+    if (!readAt(actor + 0x230, state) || !readAt(actor + 0x240, rotation) ||
+        !safeRead(state, eye, sizeof(eye)) || !readAt(rotation + 4, yaw)) {
+        release("stopped: player not readable");
+        return;
+    }
+
+    if (gMode == Mode::Goto) {
+        const auto out = gWalker.tick(eye[0], eye[2]);
+        if (out.stopped) release(out.stopped);
+        else hold(actor, out, yaw, false);
+        return;
+    }
+
+    using RegionGetter = void* (*)(uintptr_t);
+    gRegion = reinterpret_cast<RegionGetter>(gGameStart + kRegionGetterOffset)(actor);
+    if (!gRegion) { release("stopped: no block source"); return; }
+    gNames.clear();  // block pointers can differ between worlds
+
+    if (gMode == Mode::Search) {
+        if (!search(eye)) release("no reachable block found");
+        else gMode = Mode::Walk;
+    } else if (gMode == Mode::Walk) {
+        if (!gWalker.active) gWalker.start(gPath[gStep].x + 0.5f, gPath[gStep].z + 0.5f);
+        const auto out = gWalker.tick(eye[0], eye[2]);
+        if (!out.stopped) {
+            hold(actor, out, yaw, gPath[gStep].y > eye[1] - 1.62f + 0.5f);
+            return;
+        }
+        applyInput(actor, 0, 0, false);
+        gHolding = false;
+        if (std::strcmp(out.stopped, "arrived") != 0) {
+            gSkip.insert(gTarget);
+            gMode = Mode::Search;
+        } else if (++gStep >= gPath.size()) {
+            gBreakTicks = 0;
+            gMode = Mode::Break;
+        }
+    } else {
+        breakTick(actor, eye, rotation);
+    }
+}
+
+// Re-applies the held input before each frame's update.
+void holdInput() {
+    if (gHolding && std::chrono::steady_clock::now() - gLastTick <= std::chrono::milliseconds(300))
+        applyInput(gActor, gLeft, gForward, gJump);
 }
 
 using MethodFn = uintptr_t (*)(void*);
 MethodFn gMethodOriginal = nullptr;
 
+// Only records the local player and that the game is ticking.
 uintptr_t methodDetour(void* self) {
     const uintptr_t result = gMethodOriginal(self);
     uintptr_t vtable = 0;
-    if (readAt(reinterpret_cast<uintptr_t>(self), vtable) && vtable == gPlayerVtable)
-        botTick(reinterpret_cast<uintptr_t>(self));
+    if (readAt(reinterpret_cast<uintptr_t>(self), vtable) && vtable == gPlayerVtable) {
+        gActor = reinterpret_cast<uintptr_t>(self);
+        gLastTick = std::chrono::steady_clock::now();
+    }
     return result;
 }
 
 void updateDetour(void* self) {
     holdInput();
     gUpdateOriginal(self);
+    botTick();
 }
 
 struct Module { uintptr_t base = 0; bool buildMatches = false; };
@@ -296,6 +499,6 @@ bool installProbe() {
         return false;
     }
     gUpdateTarget = update;
-    LOG("stage 5 hooks installed");
+    LOG("stage 6 hooks installed");
     return true;
 }

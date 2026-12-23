@@ -1,4 +1,4 @@
-// A* over standable block positions. Not wired into the mod until blocks can be read.
+// A* over standable block positions.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -16,9 +16,10 @@ struct Pos {
 
 // solid(p) must treat hazards such as lava as unusable before this is used in game.
 inline std::vector<Pos> findPath(Pos start, Pos goal, const std::function<bool(Pos)>& solid,
-                                 int maxExpanded = 20000) {
+                                 int maxExpanded = 20000,
+                                 const std::function<bool(Pos)>& hazard = {}) {
     auto open2 = [&](Pos p) { return !solid(p) && !solid({p.x, p.y + 1, p.z}); };
-    auto standable = [&](Pos p) { return open2(p) && solid({p.x, p.y - 1, p.z}); };
+    auto standable = [&](Pos p) { const Pos below{p.x, p.y - 1, p.z}; return open2(p) && solid(below) && !(hazard && hazard(below)); };
     auto h = [&](Pos p) {
         const float dx = std::abs(p.x - goal.x), dz = std::abs(p.z - goal.z);
         return std::max(dx, dz) + 0.414f * std::min(dx, dz);
