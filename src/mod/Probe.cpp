@@ -1,10 +1,11 @@
-// Stage 4 probe (read-only): shows which bytes of the input components change per control.
-// Same interface as before: installProbe() from enable(), removeProbe() from disable().
+// Stage 5: walks to a target by writing the movement inputs. Use only in a test world.
+// Command: adb shell setprop debug.bot.cmd "'goto <x> <z>'"   or   "stop"
 #include <android/log.h>
 #include <elf.h>
 #include <link.h>
 #include <pl/memory/Hook.hpp>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -14,15 +15,9 @@
 #include <cstdio>
 #include <cstring>
 
-#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "BotProbe", __VA_ARGS__)
+#include "Walker.h"
 
-// Used by the assembly below, so they need C names.
-extern "C" {
-__attribute__((visibility("hidden"), used)) void* gBotTickPlayer = nullptr;
-__attribute__((visibility("hidden"), used)) uint32_t gBotCalls = 0;
-__attribute__((visibility("hidden"), used)) uintptr_t gBotPlayerVtable = 0;
-__attribute__((visibility("hidden"), used)) void* gBotMethodOriginal = nullptr;
-}
+#define LOG(...) __android_log_print(ANDROID_LOG_INFO, "BotProbe", __VA_ARGS__)
 
 namespace {
 constexpr char kBuildId[] = "fe42af0577971740c92ff18cd32978ef4287d824";
@@ -34,29 +29,7 @@ constexpr uint8_t kUpdatePrologue[] = {0xff, 0x43, 0x02, 0xd1, 0xfd, 0x7b, 0x05,
 constexpr uint8_t kMethodPrologue[] = {0xff, 0x83, 0x02, 0xd1, 0xfd, 0x7b, 0x06, 0xa9,
                                        0xf7, 0x3b, 0x00, 0xf9, 0xf6, 0x57, 0x08, 0xa9};
 
-// If x0 is the local player, remembers it. Touches only x16, x17 and the flags, so the
-// original receives its arguments unchanged.
-__attribute__((naked)) void methodDetour() {
-    asm volatile(
-        "ldr  x16, [x0]\n"
-        "adrp x17, gBotPlayerVtable\n"
-        "ldr  x17, [x17, :lo12:gBotPlayerVtable]\n"
-        "cmp  x16, x17\n"
-        "b.ne 1f\n"
-        "adrp x16, gBotTickPlayer\n"
-        "str  x0, [x16, :lo12:gBotTickPlayer]\n"
-        "adrp x16, gBotCalls\n"
-        "ldr  w17, [x16, :lo12:gBotCalls]\n"
-        "add  w17, w17, #1\n"
-        "str  w17, [x16, :lo12:gBotCalls]\n"
-        "1:\n"
-        "adrp x16, gBotMethodOriginal\n"
-        "ldr  x16, [x16, :lo12:gBotMethodOriginal]\n"
-        "br   x16\n");
-}
-
 uintptr_t gGameStart = 0, gGameEnd = 0;
-uintptr_t gPlayer = 0;
 
 using UpdateFn = void (*)(void*);
 UpdateFn gUpdateOriginal = nullptr;
@@ -74,19 +47,6 @@ bool safeRead(uintptr_t address, void* out, size_t size) {
 
 uintptr_t untag(uintptr_t p) { return p & 0x00ffffffffffffffULL; }
 bool inGame(uintptr_t p) { return untag(p) >= gGameStart && untag(p) < gGameEnd; }
-
-// True if the address looks like an Actor. Fills position/previous/velocity and category.
-bool readActor(uintptr_t actor, float (&v)[9], uint32_t& category) {
-    uintptr_t vtable = 0, method = 0, state = 0;
-    if (!safeRead(actor, &vtable, 8) || !inGame(vtable)) return false;
-    if (!safeRead(vtable + 0x5b8, &method, 8) || !inGame(method)) return false;
-    if (!safeRead(actor + 0x230, &state, 8) || !safeRead(state, v, sizeof(v))) return false;
-    if (!safeRead(actor + 0x228, &category, 4)) return false;
-    for (float f : v) if (!std::isfinite(f)) return false;
-    if (std::fabs(v[0]) < 0.01f && std::fabs(v[2]) < 0.01f) return false;
-    if (std::fabs(v[0]) > 3e7f || std::fabs(v[2]) > 3e7f || v[1] < -200.0f || v[1] > 2000.0f) return false;
-    return std::hypot(v[0] - v[3], v[2] - v[5]) < 10.0f;
-}
 
 template <class T>
 bool readAt(uintptr_t address, T& out) { return safeRead(address, &out, sizeof(T)); }
@@ -122,41 +82,130 @@ uintptr_t findComponent(uintptr_t actor, uint32_t hash, uint32_t& index) {
     return page;
 }
 
-void watch(const char* name, uint32_t hash, uintptr_t actor, uint32_t (&old)[48], bool& have) {
-    uint32_t index = 0, now[48];
-    const uintptr_t page = findComponent(actor, hash, index);
-    if (!page || index != 0 || !safeRead(page, now, sizeof(now))) {
-        if (have || !page) LOG("%s: unavailable (page=%p index=%u)", name, reinterpret_cast<void*>(page), index);
-        have = false;
-        return;
-    }
-    for (int i = 0; i < 48; ++i) {
-        if (have && now[i] == old[i]) continue;
-        float f;
-        std::memcpy(&f, &now[i], 4);
-        LOG("%s +0x%02x %s%08x (%.3f)", name, i * 4, have ? "-> " : "= ", now[i], f);
-    }
-    std::memcpy(old, now, sizeof(now));
-    have = true;
+bool safeWrite(uintptr_t address, const void* in, size_t size) {
+    iovec local{const_cast<void*>(in), size};
+    iovec remote{reinterpret_cast<void*>(address & 0x00ffffffffffffffULL), size};
+    return syscall(SYS_process_vm_writev, getpid(), &local, 1, &remote, 1, 0) ==
+           static_cast<long>(size);
 }
 
-void inputProbe() {
-    static auto last = std::chrono::steady_clock::now();
-    static uint32_t oldMove[48], oldRaw[48];
-    static bool haveMove = false, haveRaw = false;
-    const auto now = std::chrono::steady_clock::now();
-    const auto actor = reinterpret_cast<uintptr_t>(__atomic_load_n(&gBotTickPlayer, __ATOMIC_RELAXED));
-    // Report a missing component only once a second.
-    const auto wait = haveMove || haveRaw ? std::chrono::milliseconds(100) : std::chrono::milliseconds(1000);
-    if (!actor || now - last < wait) return;
-    last = now;
-    watch("move", 0x018b1887, actor, oldMove, haveMove);  // MoveInputComponent
-    watch("raw", 0x3613e513, actor, oldRaw, haveRaw);     // RawMoveInputComponent
+uintptr_t gPlayerVtable = 0, gActor = 0;
+Walker gWalker;
+float gLeft = 0, gForward = 0;  // input currently being held
+bool gJump = false, gHolding = false;
+std::chrono::steady_clock::time_point gLastTick;
+int gWrites = 0, gOverwritten = 0;
+
+// Writes the held input into both input components. Jump is the only flag touched.
+void applyInput(uintptr_t actor, float left, float forward, bool jump) {
+    struct Target { uint32_t hash; int vectors[3]; int flags[2]; };
+    static const Target targets[] = {
+        {0x018b1887, {0x04, 0x14, 0x24}, {0x00, 0x10}},  // MoveInputComponent
+        {0x3613e513, {0x04, 0x10, -1}, {0x00, -1}},      // RawMoveInputComponent
+    };
+    for (const auto& t : targets) {
+        uint32_t index = 0;
+        const uintptr_t page = findComponent(actor, t.hash, index);
+        if (!page || index != 0) continue;
+        const float vector[2] = {left, forward};
+        for (int offset : t.vectors)
+            if (offset >= 0) safeWrite(page + offset, vector, sizeof(vector));
+        for (int offset : t.flags) {
+            uint32_t flags = 0;
+            if (offset < 0 || !readAt(page + offset, flags)) continue;
+            flags = jump ? flags | 0x04000080u : flags & ~0x04000080u;
+            safeWrite(page + offset, &flags, sizeof(flags));
+        }
+    }
+}
+
+void release(const char* reason) {
+    if (gHolding && gActor) applyInput(gActor, 0, 0, false);
+    gHolding = false;
+    gWalker.stop();
+    LOG("%s", reason);
+}
+
+// Runs once per game tick, after the local player's own method.
+void botTick(uintptr_t actor) {
+    static char lastCommand[PROP_VALUE_MAX] = "";
+    static bool primed = false;
+    static int ticks = 0;
+    gActor = actor;
+    gLastTick = std::chrono::steady_clock::now();
+
+    char command[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.bot.cmd", command);
+    if (!primed) { std::strcpy(lastCommand, command); primed = true; }  // ignore a leftover command
+    if (std::strcmp(command, lastCommand) != 0) {
+        std::strcpy(lastCommand, command);
+        float x = 0, z = 0;
+        if (std::sscanf(command, "goto %f %f", &x, &z) == 2) {
+            gWalker.start(x, z);
+            gWrites = gOverwritten = 0;
+            LOG("walking to %.1f %.1f", x, z);
+        } else {
+            release("stopped");
+        }
+    }
+    if (!gWalker.active) return;
+
+    uintptr_t state = 0, rotation = 0;
+    float pos[3]{}, yaw = 0;
+    if (!readAt(actor + 0x230, state) || !readAt(actor + 0x240, rotation) ||
+        !safeRead(state, pos, sizeof(pos)) || !readAt(rotation + 4, yaw)) {
+        release("stopped: player not readable");
+        return;
+    }
+    const auto out = gWalker.tick(pos[0], pos[2]);
+    if (out.stopped) { release(out.stopped); return; }
+
+    // World direction to camera-relative input. Yaw 0 faces +Z, and +x input is left.
+    const float length = std::hypot(out.vx, out.vz), r = yaw / 57.29578f;
+    const float dx = out.vx / length, dz = out.vz / length;
+    gForward = -std::sin(r) * dx + std::cos(r) * dz;
+    gLeft = std::cos(r) * dx + std::sin(r) * dz;
+    gJump = out.jump;
+    gHolding = true;
+    applyInput(actor, gLeft, gForward, gJump);
+    if (++ticks % 20 == 0)
+        LOG("pos=%.2f %.2f %.2f input=(%.2f %.2f) overwritten %d/%d", pos[0], pos[1], pos[2],
+            gLeft, gForward, gOverwritten, gWrites);
+}
+
+// Re-applies the held input before each frame's update, and counts how often the game reset it.
+void holdInput() {
+    if (!gHolding) return;
+    if (std::chrono::steady_clock::now() - gLastTick > std::chrono::milliseconds(300)) {
+        gHolding = false;  // paused or left the world: do not touch the old pointer
+        gWalker.stop();
+        LOG("stopped: no player ticks");
+        return;
+    }
+    uint32_t index = 0;
+    const uintptr_t page = findComponent(gActor, 0x018b1887, index);
+    float current = 0;
+    if (page && index == 0 && readAt(page + 0x08, current)) {
+        ++gWrites;
+        if (current != gForward) ++gOverwritten;
+    }
+    applyInput(gActor, gLeft, gForward, gJump);
+}
+
+using MethodFn = uintptr_t (*)(void*);
+MethodFn gMethodOriginal = nullptr;
+
+uintptr_t methodDetour(void* self) {
+    const uintptr_t result = gMethodOriginal(self);
+    uintptr_t vtable = 0;
+    if (readAt(reinterpret_cast<uintptr_t>(self), vtable) && vtable == gPlayerVtable)
+        botTick(reinterpret_cast<uintptr_t>(self));
+    return result;
 }
 
 void updateDetour(void* self) {
+    holdInput();
     gUpdateOriginal(self);
-    inputProbe();
 }
 
 struct Module { uintptr_t base = 0; bool buildMatches = false; };
@@ -203,8 +252,8 @@ void removeProbe() {
     if (gUpdateTarget)
         pl::memory::unhook(gUpdateTarget, reinterpret_cast<void*>(&updateDetour));
     gMethodTarget = gUpdateTarget = nullptr;
-    gBotTickPlayer = nullptr;
-    gPlayer = 0;
+    gHolding = false;
+    gWalker.stop();
 }
 
 bool installProbe() {
@@ -216,10 +265,10 @@ bool installProbe() {
     gGameStart = untag(game.base);
     gGameEnd = gGameStart + 0x20000000;
 
-    gBotPlayerVtable = game.base + kPlayerVtableOffset;
+    gPlayerVtable = game.base + kPlayerVtableOffset;
     void* method = reinterpret_cast<void*>(game.base + kMethodOffset);
     if (!install(method, kMethodPrologue, reinterpret_cast<void*>(&methodDetour),
-                 &gBotMethodOriginal))
+                 reinterpret_cast<void**>(&gMethodOriginal)))
         return false;
     gMethodTarget = method;
 
@@ -230,6 +279,6 @@ bool installProbe() {
         return false;
     }
     gUpdateTarget = update;
-    LOG("stage 4 hooks installed");
+    LOG("stage 5 hooks installed");
     return true;
 }

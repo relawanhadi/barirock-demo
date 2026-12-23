@@ -14,7 +14,7 @@ struct Walker {
     void stop() { active = false; }
 
     // Call once per game tick (20 Hz).
-    Output tick(float x, float z, bool onGround) {
+    Output tick(float x, float z) {
         Output out;
         const float dx = goalX - x, dz = goalZ - z;
         const float distance = std::hypot(dx, dz);
@@ -27,7 +27,7 @@ struct Walker {
         out.vx = dx / distance * speed;
         out.vz = dz / distance * speed;
         out.yaw = std::atan2(-dx, dz) * 57.29578f;          // 0 = +Z, 90 = -X
-        out.jump = onGround && stalledTicks > 8 && stalledTicks % 15 == 9;
+        out.jump = stalledTicks > 8 && stalledTicks % 15 >= 9 && stalledTicks % 15 < 12;  // short press
         return out;
     }
 };
