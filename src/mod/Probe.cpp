@@ -126,11 +126,28 @@ void release(const char* reason) {
     LOG("%s", reason);
 }
 
+// Read-only: looks in the player for an object that points back to it, as a GameMode does.
+void searchGameMode(uintptr_t actor) {
+    int found = 0;
+    for (uintptr_t off = 0x20; off < 0x1400 && found < 10; off += 8) {
+        uintptr_t object = 0, vtable = 0, owner = 0;
+        if (!readAt(actor + off, object) || !readAt(object, vtable) || !inGame(vtable) ||
+            !readAt(object + 8, owner) || owner != actor)
+            continue;
+        ++found;
+        LOG("back-pointer object: player+0x%llx vtable offset=0x%llx",
+            static_cast<unsigned long long>(off),
+            static_cast<unsigned long long>(untag(vtable) - gGameStart));
+    }
+    LOG("game mode search done, %d object(s)", found);
+}
+
 // Runs once per game tick, after the local player's own method.
 void botTick(uintptr_t actor) {
     static char lastCommand[PROP_VALUE_MAX] = "";
     static bool primed = false;
     static int ticks = 0;
+    if (actor != gActor) searchGameMode(actor);
     gActor = actor;
     gLastTick = std::chrono::steady_clock::now();
 
