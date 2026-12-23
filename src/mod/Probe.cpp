@@ -125,6 +125,8 @@ void applyInput(uintptr_t actor, float left, float forward, bool jump) {
 
 constexpr uintptr_t kRegionGetterOffset = 0xf585cfc;    // BlockSource of an actor
 constexpr uintptr_t kGameModeInPlayer = 0xa20;
+constexpr uintptr_t kGameModeTableOffset = 0x13e45e28;   // table whose methods get logged
+constexpr uintptr_t kCreativeDestroyOffset = 0xf9c2fb0;  // sends the action, then destroys
 
 enum class Mode { Idle, Goto, Search, Walk, Break };
 Mode gMode = Mode::Idle;
@@ -335,8 +337,9 @@ void breakTick(uintptr_t actor, const float* eye, uintptr_t rotation) {
     readAt(mode + 0x24, progress);
     if (progress == 0 && gBreakTicks % 10 == 0 && nameAt(gTarget) == gWanted) {
         using Destroy = bool (*)(uintptr_t, const Pos*, uint8_t);
-        LOG("calling destroy");
-        LOG("direct destroy: %d", reinterpret_cast<Destroy>(methods[3])(mode, &gTarget, face));
+        LOG("calling creative destroy");
+        LOG("creative destroy: %d",
+            reinterpret_cast<Destroy>(gGameStart + kCreativeDestroyOffset)(mode, &gTarget, face));
     }
 
     if (nameAt(gTarget) != gWanted) {
@@ -464,6 +467,59 @@ void updateDetour(void* self) {
     botTick();
 }
 
+// ---- logs who calls the game mode, to compare hand breaking with the bot ----
+using StartFn = bool (*)(uintptr_t, const Pos*, uint8_t, bool*);
+using DestroyFn = bool (*)(uintptr_t, const Pos*, uint8_t);
+using ContinueFn = bool (*)(uintptr_t, const Pos*, uint8_t, const float*, bool*);
+StartFn gStartOriginal = nullptr;
+DestroyFn gDestroyOriginal = nullptr, gHelperOriginal = nullptr;
+ContinueFn gContinueOriginal = nullptr;
+void* gTraced[4] = {};
+
+void logCall(const char* what, void* caller) {
+    const uintptr_t at = untag(reinterpret_cast<uintptr_t>(caller)) & 0x0000ffffffffffffULL;
+    if (at >= gGameStart && at < gGameEnd)
+        LOG("game called %s from +0x%llx", what, static_cast<unsigned long long>(at - gGameStart));
+}
+
+bool startTrace(uintptr_t mode, const Pos* pos, uint8_t face, bool* destroyed) {
+    logCall("start", __builtin_return_address(0));
+    return gStartOriginal(mode, pos, face, destroyed);
+}
+bool destroyTrace(uintptr_t mode, const Pos* pos, uint8_t face) {
+    logCall("destroy", __builtin_return_address(0));
+    return gDestroyOriginal(mode, pos, face);
+}
+bool helperTrace(uintptr_t mode, const Pos* pos, uint8_t face) {
+    logCall("creativeDestroy", __builtin_return_address(0));
+    return gHelperOriginal(mode, pos, face);
+}
+bool continueTrace(uintptr_t mode, const Pos* pos, uint8_t face, const float* at, bool* destroyed) {
+    static uint32_t n = 0;
+    if (n++ % 20 == 0) logCall("continue", __builtin_return_address(0));
+    return gContinueOriginal(mode, pos, face, at, destroyed);
+}
+
+void installTraces() {
+    auto** table = reinterpret_cast<void**>(gGameStart + kGameModeTableOffset);
+    void* targets[4] = {table[2], table[3], table[4],
+                        reinterpret_cast<void*>(gGameStart + kCreativeDestroyOffset)};
+    void* detours[4] = {reinterpret_cast<void*>(&startTrace), reinterpret_cast<void*>(&destroyTrace),
+                        reinterpret_cast<void*>(&continueTrace), reinterpret_cast<void*>(&helperTrace)};
+    void** originals[4] = {reinterpret_cast<void**>(&gStartOriginal), reinterpret_cast<void**>(&gDestroyOriginal),
+                           reinterpret_cast<void**>(&gContinueOriginal), reinterpret_cast<void**>(&gHelperOriginal)};
+    for (int i = 0; i < 4; ++i)
+        if (pl::memory::hook(targets[i], detours[i], originals[i]) == 0) gTraced[i] = targets[i];
+        else LOG("trace hook %d failed", i);
+}
+
+void removeTraces() {
+    void* detours[4] = {reinterpret_cast<void*>(&startTrace), reinterpret_cast<void*>(&destroyTrace),
+                        reinterpret_cast<void*>(&continueTrace), reinterpret_cast<void*>(&helperTrace)};
+    for (int i = 0; i < 4; ++i)
+        if (gTraced[i]) pl::memory::unhook(gTraced[i], detours[i]);
+}
+
 struct Module { uintptr_t base = 0; bool buildMatches = false; };
 
 int findGame(dl_phdr_info* info, size_t, void* out) {
@@ -503,6 +559,7 @@ bool install(void* target, const uint8_t* prologue, void* detour, void** origina
 }  // namespace
 
 void removeProbe() {
+    removeTraces();
     if (gMethodTarget)
         pl::memory::unhook(gMethodTarget, reinterpret_cast<void*>(&methodDetour));
     if (gUpdateTarget)
@@ -535,6 +592,7 @@ bool installProbe() {
         return false;
     }
     gUpdateTarget = update;
-    LOG("stage 6 hooks installed");
+    installTraces();
+    LOG("stage 6b hooks installed");
     return true;
 }
