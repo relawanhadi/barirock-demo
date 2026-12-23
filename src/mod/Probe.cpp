@@ -1,12 +1,10 @@
-// Stage 3: walks to a target. Writes velocity and yaw, so use only in a test world.
-// Command: adb shell setprop debug.bot.cmd "'goto <x> <z>'"   or   "stop"
+// Stage 4 probe (read-only): shows which bytes of the input components change per control.
 // Same interface as before: installProbe() from enable(), removeProbe() from disable().
 #include <android/log.h>
 #include <elf.h>
 #include <link.h>
 #include <pl/memory/Hook.hpp>
 #include <sys/syscall.h>
-#include <sys/system_properties.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -15,8 +13,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-
-#include "Walker.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "BotProbe", __VA_ARGS__)
 
@@ -92,104 +88,75 @@ bool readActor(uintptr_t actor, float (&v)[9], uint32_t& category) {
     return std::hypot(v[0] - v[3], v[2] - v[5]) < 10.0f;
 }
 
-void logPlayer() {
-    static auto last = std::chrono::steady_clock::now();
-    static float lastPos[3]{};
-    static bool haveLast = false;
-    static uint32_t lastCalls = 0;
-    const auto now = std::chrono::steady_clock::now();
-    const float seconds = std::chrono::duration<float>(now - last).count();
-    if (seconds < 1.0f) return;
-    last = now;
+template <class T>
+bool readAt(uintptr_t address, T& out) { return safeRead(address, &out, sizeof(T)); }
 
-    const uint32_t calls = __atomic_load_n(&gBotCalls, __ATOMIC_RELAXED);
-    const uint32_t newCalls = calls - lastCalls;
-    lastCalls = calls;
-    const auto latest = reinterpret_cast<uintptr_t>(__atomic_load_n(&gBotTickPlayer, __ATOMIC_RELAXED));
-    if (latest && latest != gPlayer) { gPlayer = latest; haveLast = false; }
+// Address of the actor's component with this name hash, or 0. Same walk as the game's own lookup.
+// Sets index to the component's position in its page; only index 0 gives a known address.
+uintptr_t findComponent(uintptr_t actor, uint32_t hash, uint32_t& index) {
+    uintptr_t registry = 0, begin = 0, end = 0, entries = 0, pool = 0;
+    uint32_t id = 0;
+    if (!readAt(actor + 0x10, registry) || !readAt(actor + 0x18, id) || !readAt(registry + 0x38, begin) ||
+        !readAt(registry + 0x40, end) || !readAt(registry + 0x50, entries) || end <= begin)
+        return 0;
+    const uint32_t buckets = static_cast<uint32_t>((end - begin) / 8);
+    int64_t next = -1;
+    if (!readAt(begin + ((buckets - 1) & hash) * 8, next)) return 0;
+    for (int hops = 0; next != -1 && hops < 4096; ++hops) {
+        const uintptr_t entry = entries + next * 0x20;
+        uint32_t key = 0;
+        if (!readAt(entry, next) || !readAt(entry + 8, key)) return 0;
+        if (key != hash) continue;
+        if (!readAt(entry + 0x10, pool)) return 0;
+        break;
+    }
+    uintptr_t sparseBegin = 0, sparseEnd = 0, sparsePage = 0, packed = 0, page = 0;
+    if (!pool || !readAt(pool + 8, sparseBegin) || !readAt(pool + 0x10, sparseEnd)) return 0;
+    const uint32_t slot = (id >> 11) & 0x7f;
+    if (slot >= (sparseEnd - sparseBegin) / 8 || !readAt(sparseBegin + slot * 8, sparsePage) || !sparsePage)
+        return 0;
+    uint32_t value = 0;
+    if (!readAt(sparsePage + (id & 0x7ff) * 4, value) || (value ^ (id & 0xfffc0000u)) >= 0x3ffff) return 0;
+    if (!readAt(pool + 0x50, packed) || !readAt(packed + ((value >> 7) & 0x7ff) * 8, page)) return 0;
+    index = value & 0x7f;
+    return page;
+}
 
-    if (!gPlayer) { LOG("waiting for player: walk a few steps"); return; }
-    LOG("player method calls since last report: %u", newCalls);
-    float v[9];
-    uint32_t category = 0;
-    if (!readActor(gPlayer, v, category)) {
-        LOG("player %p no longer looks valid", reinterpret_cast<void*>(gPlayer));
-        gPlayer = 0;
-        gBotTickPlayer = nullptr;
-        haveLast = false;
+void watch(const char* name, uint32_t hash, uintptr_t actor, uint32_t (&old)[48], bool& have) {
+    uint32_t index = 0, now[48];
+    const uintptr_t page = findComponent(actor, hash, index);
+    if (!page || index != 0 || !safeRead(page, now, sizeof(now))) {
+        if (have || !page) LOG("%s: unavailable (page=%p index=%u)", name, reinterpret_cast<void*>(page), index);
+        have = false;
         return;
     }
-    const float moved = haveLast ? std::hypot(v[0] - lastPos[0], v[2] - lastPos[2]) / seconds : 0.0f;
-    std::memcpy(lastPos, v, sizeof(lastPos));
-    haveLast = true;
-    LOG("actor=%p cat=0x%x pos=(%.2f %.2f %.2f) delta=(%.3f %.3f %.3f) measured=%.2f blocks/s",
-        reinterpret_cast<void*>(gPlayer), category, v[0], v[1], v[2], v[6], v[7], v[8], moved);
-}
-
-bool safeWrite(uintptr_t address, const void* in, size_t size) {
-    iovec local{const_cast<void*>(in), size};
-    iovec remote{reinterpret_cast<void*>(address & 0x00ffffffffffffffULL), size};
-    return syscall(SYS_process_vm_writev, getpid(), &local, 1, &remote, 1, 0) ==
-           static_cast<long>(size);
-}
-
-Walker gWalker;
-
-// Runs before the game's update, at most once per 50 ms.
-void botTick() {
-    static auto last = std::chrono::steady_clock::now();
-    static auto lastPlayerTick = last;
-    static uint32_t seenCalls = 0;
-    static char lastCommand[PROP_VALUE_MAX] = "";
-    static bool primed = false;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - last < std::chrono::milliseconds(50)) return;
-    last = now;
-
-    const uint32_t calls = __atomic_load_n(&gBotCalls, __ATOMIC_RELAXED);
-    if (calls != seenCalls) { seenCalls = calls; lastPlayerTick = now; }
-
-    char command[PROP_VALUE_MAX] = "";
-    __system_property_get("debug.bot.cmd", command);
-    if (!primed) { std::strcpy(lastCommand, command); primed = true; }  // ignore a leftover command
-    if (std::strcmp(command, lastCommand) != 0) {
-        std::strcpy(lastCommand, command);
-        float x = 0, z = 0;
-        if (std::sscanf(command, "goto %f %f", &x, &z) == 2) { gWalker.start(x, z); LOG("walking to %.1f %.1f", x, z); }
-        else { gWalker.stop(); LOG("stopped"); }
+    for (int i = 0; i < 48; ++i) {
+        if (have && now[i] == old[i]) continue;
+        float f;
+        std::memcpy(&f, &now[i], 4);
+        LOG("%s +0x%02x %s%08x (%.3f)", name, i * 4, have ? "-> " : "= ", now[i], f);
     }
-    if (!gWalker.active) return;
+    std::memcpy(old, now, sizeof(now));
+    have = true;
+}
 
-    // Paused or left the world: the player's method stops running.
-    if (now - lastPlayerTick > std::chrono::milliseconds(300)) { gWalker.stop(); LOG("stopped: no player ticks"); return; }
-
+void inputProbe() {
+    static auto last = std::chrono::steady_clock::now();
+    static uint32_t oldMove[48], oldRaw[48];
+    static bool haveMove = false, haveRaw = false;
+    const auto now = std::chrono::steady_clock::now();
     const auto actor = reinterpret_cast<uintptr_t>(__atomic_load_n(&gBotTickPlayer, __ATOMIC_RELAXED));
-    float v[9];
-    uint32_t category = 0;
-    uintptr_t state = 0, rotation = 0;
-    if (!actor || !readActor(actor, v, category) || !safeRead(actor + 0x230, &state, 8) ||
-        !safeRead(actor + 0x240, &rotation, 8)) {
-        gWalker.stop(); LOG("stopped: player not readable"); return;
-    }
-    const bool onGround = std::fabs(v[7] + 0.0784f) < 0.01f;
-    const auto out = gWalker.tick(v[0], v[2], onGround);
-    if (out.stopped) {
-        const float zero = 0;
-        safeWrite(state + 0x18, &zero, 4);
-        safeWrite(state + 0x20, &zero, 4);
-        LOG("%s at %.2f %.2f %.2f", out.stopped, v[0], v[1], v[2]);
-        return;
-    }
-    safeWrite(state + 0x18, &out.vx, 4);
-    safeWrite(state + 0x20, &out.vz, 4);
-    if (out.jump) { const float up = 0.42f; safeWrite(state + 0x1c, &up, 4); }
-    safeWrite(rotation + 4, &out.yaw, 4);
+    // Report a missing component only once a second.
+    const auto wait = haveMove || haveRaw ? std::chrono::milliseconds(100) : std::chrono::milliseconds(1000);
+    if (!actor || now - last < wait) return;
+    last = now;
+    watch("move", 0x018b1887, actor, oldMove, haveMove);  // MoveInputComponent
+    watch("raw", 0x3613e513, actor, oldRaw, haveRaw);     // RawMoveInputComponent
 }
 
 void updateDetour(void* self) {
-    botTick();
     gUpdateOriginal(self);
-    logPlayer();
+    inputProbe();
 }
 
 struct Module { uintptr_t base = 0; bool buildMatches = false; };
@@ -263,6 +230,6 @@ bool installProbe() {
         return false;
     }
     gUpdateTarget = update;
-    LOG("stage 3 hooks installed");
+    LOG("stage 4 hooks installed");
     return true;
 }
