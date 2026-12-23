@@ -1,4 +1,4 @@
-// Stage 2b probe (read-only): finds which argument (or pointer inside it) is the local player.
+// Stage 2c probe (read-only): captures the local player with no item drop, then logs its state.
 // Same interface as before: installProbe() from enable(), removeProbe() from disable().
 #include <android/log.h>
 #include <elf.h>
@@ -18,34 +18,40 @@
 
 // Used by the assembly below, so they need C names.
 extern "C" {
-__attribute__((visibility("hidden"), used)) uintptr_t gBotArgs[3] = {};
+__attribute__((visibility("hidden"), used)) void* gBotTickPlayer = nullptr;
 __attribute__((visibility("hidden"), used)) uint32_t gBotCalls = 0;
-__attribute__((visibility("hidden"), used)) void* gBotInventoryOriginal = nullptr;
+__attribute__((visibility("hidden"), used)) uintptr_t gBotPlayerVtable = 0;
+__attribute__((visibility("hidden"), used)) void* gBotMethodOriginal = nullptr;
 }
 
 namespace {
 constexpr char kBuildId[] = "fe42af0577971740c92ff18cd32978ef4287d824";
 constexpr uintptr_t kUpdateOffset = 0x8ffd838;
-constexpr uintptr_t kInventoryOffset = 0xa500020;  // LocalPlayer::sendComplexInventoryTransaction
+constexpr uintptr_t kMethodOffset = 0xfc2700c;      // local player vtable entry +0x5b8
+constexpr uintptr_t kPlayerVtableOffset = 0x13bc81f0;
 constexpr uint8_t kUpdatePrologue[] = {0xff, 0x43, 0x02, 0xd1, 0xfd, 0x7b, 0x05, 0xa9,
                                        0xf7, 0x33, 0x00, 0xf9, 0xf6, 0x57, 0x07, 0xa9};
-constexpr uint8_t kInventoryPrologue[] = {0xff, 0x83, 0x03, 0xd1, 0xfd, 0x7b, 0x08, 0xa9,
-                                          0xfc, 0x6f, 0x09, 0xa9, 0xfa, 0x67, 0x0a, 0xa9};
+constexpr uint8_t kMethodPrologue[] = {0xff, 0x83, 0x02, 0xd1, 0xfd, 0x7b, 0x06, 0xa9,
+                                       0xf7, 0x3b, 0x00, 0xf9, 0xf6, 0x57, 0x08, 0xa9};
 
-// Records x0-x2 and jumps on. Touches only the scratch registers x16 and x17, so every
-// argument register reaches the original unchanged.
-__attribute__((naked)) void inventoryDetour() {
+// If x0 is the local player, remembers it. Touches only x16, x17 and the flags, so the
+// original receives its arguments unchanged.
+__attribute__((naked)) void methodDetour() {
     asm volatile(
-        "adrp x16, gBotArgs\n"
-        "add  x16, x16, :lo12:gBotArgs\n"
-        "stp  x0, x1, [x16]\n"
-        "str  x2, [x16, #16]\n"
+        "ldr  x16, [x0]\n"
+        "adrp x17, gBotPlayerVtable\n"
+        "ldr  x17, [x17, :lo12:gBotPlayerVtable]\n"
+        "cmp  x16, x17\n"
+        "b.ne 1f\n"
+        "adrp x16, gBotTickPlayer\n"
+        "str  x0, [x16, :lo12:gBotTickPlayer]\n"
         "adrp x16, gBotCalls\n"
         "ldr  w17, [x16, :lo12:gBotCalls]\n"
         "add  w17, w17, #1\n"
         "str  w17, [x16, :lo12:gBotCalls]\n"
-        "adrp x16, gBotInventoryOriginal\n"
-        "ldr  x16, [x16, :lo12:gBotInventoryOriginal]\n"
+        "1:\n"
+        "adrp x16, gBotMethodOriginal\n"
+        "ldr  x16, [x16, :lo12:gBotMethodOriginal]\n"
         "br   x16\n");
 }
 
@@ -55,7 +61,7 @@ uintptr_t gPlayer = 0;
 using UpdateFn = void (*)(void*);
 UpdateFn gUpdateOriginal = nullptr;
 void* gUpdateTarget = nullptr;
-void* gInventoryTarget = nullptr;
+void* gMethodTarget = nullptr;
 
 // Reads our own memory without crashing on a bad or stale pointer.
 bool safeRead(uintptr_t address, void* out, size_t size) {
@@ -82,47 +88,30 @@ bool readActor(uintptr_t actor, float (&v)[9], uint32_t& category) {
     return std::hypot(v[0] - v[3], v[2] - v[5]) < 10.0f;
 }
 
-// Checks each captured argument, then every pointer in its first 0x200 bytes.
-void searchForPlayer() {
-    int found = 0;
-    for (int arg = 0; arg < 3; ++arg) {
-        const uintptr_t root = __atomic_load_n(&gBotArgs[arg], __ATOMIC_RELAXED);
-        LOG("x%d = %p", arg, reinterpret_cast<void*>(root));
-        for (int off = -8; off < 0x200; off += 8) {  // -8 stands for the argument itself
-            uintptr_t candidate = root;
-            if (off >= 0 && !safeRead(root + off, &candidate, 8)) continue;
-            float v[9];
-            uint32_t category = 0;
-            if (!readActor(candidate, v, category) || found >= 12) continue;
-            ++found;
-            LOG("candidate x%d%s+0x%x = %p cat=0x%x pos=(%.2f %.2f %.2f)", arg,
-                off < 0 ? " itself" : "", off < 0 ? 0 : off, reinterpret_cast<void*>(candidate),
-                category, v[0], v[1], v[2]);
-            if (!gPlayer) gPlayer = candidate;
-        }
-    }
-    LOG("search done, %d candidate(s)", found);
-}
-
 void logPlayer() {
-    static uint32_t handled = 0;
-    const uint32_t calls = __atomic_load_n(&gBotCalls, __ATOMIC_RELAXED);
-    if (!gPlayer && calls != handled) { handled = calls; searchForPlayer(); }
-
     static auto last = std::chrono::steady_clock::now();
     static float lastPos[3]{};
     static bool haveLast = false;
+    static uint32_t lastCalls = 0;
     const auto now = std::chrono::steady_clock::now();
     const float seconds = std::chrono::duration<float>(now - last).count();
     if (seconds < 1.0f) return;
     last = now;
 
-    if (!gPlayer) { LOG("waiting for player: drop or move an item"); return; }
+    const uint32_t calls = __atomic_load_n(&gBotCalls, __ATOMIC_RELAXED);
+    const uint32_t newCalls = calls - lastCalls;
+    lastCalls = calls;
+    const auto latest = reinterpret_cast<uintptr_t>(__atomic_load_n(&gBotTickPlayer, __ATOMIC_RELAXED));
+    if (latest && latest != gPlayer) { gPlayer = latest; haveLast = false; }
+
+    if (!gPlayer) { LOG("waiting for player: walk a few steps"); return; }
+    LOG("player method calls since last report: %u", newCalls);
     float v[9];
     uint32_t category = 0;
     if (!readActor(gPlayer, v, category)) {
         LOG("player %p no longer looks valid", reinterpret_cast<void*>(gPlayer));
         gPlayer = 0;
+        gBotTickPlayer = nullptr;
         haveLast = false;
         return;
     }
@@ -187,11 +176,12 @@ bool install(void* target, const uint8_t* prologue, void* detour, void** origina
 }  // namespace
 
 void removeProbe() {
-    if (gInventoryTarget)
-        pl::memory::unhook(gInventoryTarget, reinterpret_cast<void*>(&inventoryDetour));
+    if (gMethodTarget)
+        pl::memory::unhook(gMethodTarget, reinterpret_cast<void*>(&methodDetour));
     if (gUpdateTarget)
         pl::memory::unhook(gUpdateTarget, reinterpret_cast<void*>(&updateDetour));
-    gInventoryTarget = gUpdateTarget = nullptr;
+    gMethodTarget = gUpdateTarget = nullptr;
+    gBotTickPlayer = nullptr;
     gPlayer = 0;
 }
 
@@ -204,11 +194,12 @@ bool installProbe() {
     gGameStart = untag(game.base);
     gGameEnd = gGameStart + 0x20000000;
 
-    void* inventory = reinterpret_cast<void*>(game.base + kInventoryOffset);
-    if (!install(inventory, kInventoryPrologue, reinterpret_cast<void*>(&inventoryDetour),
-                 &gBotInventoryOriginal))
+    gBotPlayerVtable = game.base + kPlayerVtableOffset;
+    void* method = reinterpret_cast<void*>(game.base + kMethodOffset);
+    if (!install(method, kMethodPrologue, reinterpret_cast<void*>(&methodDetour),
+                 &gBotMethodOriginal))
         return false;
-    gInventoryTarget = inventory;
+    gMethodTarget = method;
 
     void* update = reinterpret_cast<void*>(game.base + kUpdateOffset);
     if (!install(update, kUpdatePrologue, reinterpret_cast<void*>(&updateDetour),
@@ -217,6 +208,6 @@ bool installProbe() {
         return false;
     }
     gUpdateTarget = update;
-    LOG("stage 2 hooks installed");
+    LOG("stage 2c hooks installed");
     return true;
 }
