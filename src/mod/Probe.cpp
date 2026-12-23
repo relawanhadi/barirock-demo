@@ -127,6 +127,7 @@ constexpr uintptr_t kRegionGetterOffset = 0xf585cfc;    // BlockSource of an act
 constexpr uintptr_t kGameModeInPlayer = 0xa20;
 constexpr uintptr_t kGameModeTableOffset = 0x13e45e28;   // table whose methods get logged
 constexpr uintptr_t kCreativeDestroyOffset = 0xf9c2fb0;  // sends the action, then destroys
+constexpr uintptr_t kMarkBreakingOffset = 0xfc41c74;     // sets player+0xaa2, as the game does
 
 enum class Mode { Idle, Goto, Search, Walk, Break };
 Mode gMode = Mode::Idle;
@@ -282,6 +283,8 @@ int search(const float* eye) {
 }
 
 void release(const char* reason) {
+    const uint8_t idle = 0;
+    if (gMode == Mode::Break && gActor) safeWrite(gActor + 0xaa2, &idle, 1);
     if (gHolding && gActor) applyInput(gActor, 0, 0, false);
     gHolding = false;
     gWalker.stop();
@@ -319,42 +322,34 @@ void breakTick(uintptr_t actor, const float* eye, uintptr_t rotation) {
     uint8_t face = std::fabs(dy) > std::fabs(dx) && std::fabs(dy) > std::fabs(dz) ? (dy > 0 ? 0 : 1)
                    : std::fabs(dx) > std::fabs(dz)                                ? (dx > 0 ? 4 : 5)
                                                                                   : (dz > 0 ? 2 : 3);
-    bool destroyed = false;
+    // Same sequence as the game's own wrappers: start, mark the player as breaking, then continue
+    // every tick. The game destroys the block itself from inside continue.
+    bool destroyed = false, ok = false;
+    const uint8_t idle = 0;
     if (gBreakTicks == 0) {
-        LOG("game mode table offset=0x%llx", static_cast<unsigned long long>(untag(table) - gGameStart));
-        LOG("calling start");
-        const bool ok = reinterpret_cast<Start>(methods[2])(mode, &gTarget, face, &destroyed);
+        ok = reinterpret_cast<Start>(methods[2])(mode, &gTarget, face, &destroyed);
         LOG("start breaking: %d", ok);
     } else {
-        if (gBreakTicks < 3) LOG("calling continue");
-        reinterpret_cast<Continue>(methods[4])(mode, &gTarget, face, eye, &destroyed);
-        if (gBreakTicks < 3) LOG("continue returned");
+        ok = reinterpret_cast<Continue>(methods[4])(mode, &gTarget, face, eye, &destroyed);
     }
+    if (ok) reinterpret_cast<void (*)(uintptr_t)>(gGameStart + kMarkBreakingOffset)(actor);
     ++gBreakTicks;
 
-    // Creative never builds up progress, so destroy directly. In survival this is refused until done.
-    float progress = 0;
-    readAt(mode + 0x24, progress);
-    if (progress == 0 && gBreakTicks % 10 == 0 && nameAt(gTarget) == gWanted) {
-        using Destroy = bool (*)(uintptr_t, const Pos*, uint8_t);
-        LOG("calling creative destroy");
-        LOG("creative destroy: %d",
-            reinterpret_cast<Destroy>(gGameStart + kCreativeDestroyOffset)(mode, &gTarget, face));
-    }
-
-    if (nameAt(gTarget) != gWanted) {
+    const bool gone = nameAt(gTarget) != gWanted;
+    if (gone || !ok || gBreakTicks >= 300) {
+        safeWrite(actor + 0xaa2, &idle, 1);
         reinterpret_cast<Stop>(methods[5])(mode, &gTarget);
-        LOG("broke %d %d %d (total %d)", gTarget.x, gTarget.y, gTarget.z, ++gMined);
-        startSearch();
-    } else if (gBreakTicks % 20 == 0) {
-        uint8_t flag = 0;
-        readAt(actor + 0xaa2, flag);
-        LOG("breaking: progress=%.2f flag=%u", progress, flag);
-        if (gBreakTicks >= 200) {
-            reinterpret_cast<Stop>(methods[5])(mode, &gTarget);
+        if (gone) {
+            LOG("broke %d %d %d (total %d)", gTarget.x, gTarget.y, gTarget.z, ++gMined);
+        } else {
+            LOG("gave up on this block (ok=%d, ticks=%d)", ok, gBreakTicks);
             gSkip.insert(gTarget);
-            startSearch();
         }
+        startSearch();
+    } else if (gBreakTicks % 10 == 0) {
+        float progress = 0;
+        readAt(mode + 0x24, progress);
+        LOG("breaking: progress=%.2f", progress);
     }
 }
 
@@ -593,6 +588,6 @@ bool installProbe() {
     }
     gUpdateTarget = update;
     installTraces();
-    LOG("stage 6b hooks installed");
+    LOG("stage 6c hooks installed");
     return true;
 }
