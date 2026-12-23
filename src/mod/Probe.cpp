@@ -1,4 +1,4 @@
-// Stage 2 probe (read-only): captures the local player, then logs its state once a second.
+// Stage 2b probe (read-only): finds which argument (or pointer inside it) is the local player.
 // Same interface as before: installProbe() from enable(), removeProbe() from disable().
 #include <android/log.h>
 #include <elf.h>
@@ -18,7 +18,8 @@
 
 // Used by the assembly below, so they need C names.
 extern "C" {
-__attribute__((visibility("hidden"), used)) void* gBotPlayer = nullptr;
+__attribute__((visibility("hidden"), used)) uintptr_t gBotArgs[3] = {};
+__attribute__((visibility("hidden"), used)) uint32_t gBotCalls = 0;
 __attribute__((visibility("hidden"), used)) void* gBotInventoryOriginal = nullptr;
 }
 
@@ -31,16 +32,25 @@ constexpr uint8_t kUpdatePrologue[] = {0xff, 0x43, 0x02, 0xd1, 0xfd, 0x7b, 0x05,
 constexpr uint8_t kInventoryPrologue[] = {0xff, 0x83, 0x03, 0xd1, 0xfd, 0x7b, 0x08, 0xa9,
                                           0xfc, 0x6f, 0x09, 0xa9, 0xfa, 0x67, 0x0a, 0xa9};
 
-// Records x0 and jumps on. Touches only the scratch register x16, so every argument
-// register reaches the original unchanged, whatever its real signature is.
+// Records x0-x2 and jumps on. Touches only the scratch registers x16 and x17, so every
+// argument register reaches the original unchanged.
 __attribute__((naked)) void inventoryDetour() {
     asm volatile(
-        "adrp x16, gBotPlayer\n"
-        "str  x0, [x16, :lo12:gBotPlayer]\n"
+        "adrp x16, gBotArgs\n"
+        "add  x16, x16, :lo12:gBotArgs\n"
+        "stp  x0, x1, [x16]\n"
+        "str  x2, [x16, #16]\n"
+        "adrp x16, gBotCalls\n"
+        "ldr  w17, [x16, :lo12:gBotCalls]\n"
+        "add  w17, w17, #1\n"
+        "str  w17, [x16, :lo12:gBotCalls]\n"
         "adrp x16, gBotInventoryOriginal\n"
         "ldr  x16, [x16, :lo12:gBotInventoryOriginal]\n"
         "br   x16\n");
 }
+
+uintptr_t gGameStart = 0, gGameEnd = 0;
+uintptr_t gPlayer = 0;
 
 using UpdateFn = void (*)(void*);
 UpdateFn gUpdateOriginal = nullptr;
@@ -56,7 +66,49 @@ bool safeRead(uintptr_t address, void* out, size_t size) {
            static_cast<long>(size);
 }
 
+uintptr_t untag(uintptr_t p) { return p & 0x00ffffffffffffffULL; }
+bool inGame(uintptr_t p) { return untag(p) >= gGameStart && untag(p) < gGameEnd; }
+
+// True if the address looks like an Actor. Fills position/previous/velocity and category.
+bool readActor(uintptr_t actor, float (&v)[9], uint32_t& category) {
+    uintptr_t vtable = 0, method = 0, state = 0;
+    if (!safeRead(actor, &vtable, 8) || !inGame(vtable)) return false;
+    if (!safeRead(vtable + 0x5b8, &method, 8) || !inGame(method)) return false;
+    if (!safeRead(actor + 0x230, &state, 8) || !safeRead(state, v, sizeof(v))) return false;
+    if (!safeRead(actor + 0x228, &category, 4)) return false;
+    for (float f : v) if (!std::isfinite(f)) return false;
+    if (std::fabs(v[0]) < 0.01f && std::fabs(v[2]) < 0.01f) return false;
+    if (std::fabs(v[0]) > 3e7f || std::fabs(v[2]) > 3e7f || v[1] < -200.0f || v[1] > 2000.0f) return false;
+    return std::hypot(v[0] - v[3], v[2] - v[5]) < 10.0f;
+}
+
+// Checks each captured argument, then every pointer in its first 0x200 bytes.
+void searchForPlayer() {
+    int found = 0;
+    for (int arg = 0; arg < 3; ++arg) {
+        const uintptr_t root = __atomic_load_n(&gBotArgs[arg], __ATOMIC_RELAXED);
+        LOG("x%d = %p", arg, reinterpret_cast<void*>(root));
+        for (int off = -8; off < 0x200; off += 8) {  // -8 stands for the argument itself
+            uintptr_t candidate = root;
+            if (off >= 0 && !safeRead(root + off, &candidate, 8)) continue;
+            float v[9];
+            uint32_t category = 0;
+            if (!readActor(candidate, v, category) || found >= 12) continue;
+            ++found;
+            LOG("candidate x%d%s+0x%x = %p cat=0x%x pos=(%.2f %.2f %.2f)", arg,
+                off < 0 ? " itself" : "", off < 0 ? 0 : off, reinterpret_cast<void*>(candidate),
+                category, v[0], v[1], v[2]);
+            if (!gPlayer) gPlayer = candidate;
+        }
+    }
+    LOG("search done, %d candidate(s)", found);
+}
+
 void logPlayer() {
+    static uint32_t handled = 0;
+    const uint32_t calls = __atomic_load_n(&gBotCalls, __ATOMIC_RELAXED);
+    if (!gPlayer && calls != handled) { handled = calls; searchForPlayer(); }
+
     static auto last = std::chrono::steady_clock::now();
     static float lastPos[3]{};
     static bool haveLast = false;
@@ -65,15 +117,12 @@ void logPlayer() {
     if (seconds < 1.0f) return;
     last = now;
 
-    const auto actor = reinterpret_cast<uintptr_t>(__atomic_load_n(&gBotPlayer, __ATOMIC_RELAXED));
-    if (!actor) { LOG("waiting for player: drop or move an item"); return; }
-
+    if (!gPlayer) { LOG("waiting for player: drop or move an item"); return; }
+    float v[9];
     uint32_t category = 0;
-    uintptr_t state = 0;
-    float v[9]{};  // presumed: position, previous position, per-tick velocity
-    if (!safeRead(actor + 0x228, &category, sizeof(category)) ||
-        !safeRead(actor + 0x230, &state, sizeof(state)) || !safeRead(state, v, sizeof(v))) {
-        LOG("player %p is not readable", reinterpret_cast<void*>(actor));
+    if (!readActor(gPlayer, v, category)) {
+        LOG("player %p no longer looks valid", reinterpret_cast<void*>(gPlayer));
+        gPlayer = 0;
         haveLast = false;
         return;
     }
@@ -81,7 +130,7 @@ void logPlayer() {
     std::memcpy(lastPos, v, sizeof(lastPos));
     haveLast = true;
     LOG("actor=%p cat=0x%x pos=(%.2f %.2f %.2f) delta=(%.3f %.3f %.3f) measured=%.2f blocks/s",
-        reinterpret_cast<void*>(actor), category, v[0], v[1], v[2], v[6], v[7], v[8], moved);
+        reinterpret_cast<void*>(gPlayer), category, v[0], v[1], v[2], v[6], v[7], v[8], moved);
 }
 
 void updateDetour(void* self) {
@@ -133,13 +182,17 @@ void removeProbe() {
     if (gUpdateTarget)
         pl::memory::unhook(gUpdateTarget, reinterpret_cast<void*>(&updateDetour));
     gInventoryTarget = gUpdateTarget = nullptr;
-    gBotPlayer = nullptr;
+    gPlayer = 0;
 }
 
 bool installProbe() {
     Module game;
     dl_iterate_phdr(findGame, &game);
     if (!game.base || !game.buildMatches) { LOG("game missing or wrong BuildId"); return false; }
+
+    // The game is well under 512 MB; used only to recognize pointers into it.
+    gGameStart = untag(game.base);
+    gGameEnd = gGameStart + 0x20000000;
 
     void* inventory = reinterpret_cast<void*>(game.base + kInventoryOffset);
     if (!install(inventory, kInventoryPrologue, reinterpret_cast<void*>(&inventoryDetour),
