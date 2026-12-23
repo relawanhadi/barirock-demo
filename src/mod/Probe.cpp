@@ -136,6 +136,11 @@ std::set<Pos> gSkip;
 int gBreakTicks = 0, gMined = 0;
 void* gRegion = nullptr;
 
+constexpr int kSearchRadius = 64, kBelow = 16, kAbove = 24, kPerTick = 20000;
+int gRing = 0, gStopRing = kSearchRadius;
+Pos gCenter{};
+std::vector<std::pair<float, Pos>> gFound;
+
 // ---- blocks ----
 std::map<const void*, std::string> gNames;
 int gLegacyAt = -1, gNameAt = -1;  // found at run time: block -> *(+gLegacyAt) -> string at +gNameAt
@@ -207,20 +212,37 @@ float distanceToBlock(const float* eye, Pos p) {
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-// Picks the nearest wanted block that has a path to a spot within reach.
-bool search(const float* eye) {
+void startSearch() {
+    gRing = 0;
+    gStopRing = kSearchRadius;
+    gFound.clear();
+    gMode = Mode::Search;
+}
+
+// Scans outward a few rings per tick. Returns 0 while working, 1 with a path, -1 if nothing is left.
+int search(const float* eye) {
     const Pos feet{static_cast<int>(std::floor(eye[0])), static_cast<int>(std::floor(eye[1] - 1.5f)),
                    static_cast<int>(std::floor(eye[2]))};
-    std::vector<std::pair<float, Pos>> found;
-    for (int dx = -12; dx <= 12; ++dx)
-        for (int dy = -3; dy <= 5; ++dy)
-            for (int dz = -12; dz <= 12; ++dz) {
-                const Pos p{feet.x + dx, feet.y + dy, feet.z + dz};
-                if (!gSkip.count(p) && nameAt(p) == gWanted) found.push_back({distanceToBlock(eye, p), p});
-            }
+    if (gRing == 0) gCenter = feet;
+    for (int budget = kPerTick; budget > 0 && gRing <= gStopRing; ++gRing) {
+        for (int dx = -gRing; dx <= gRing; ++dx) {
+            // Only the outline of the square: inner columns were done in earlier rings.
+            const int step = (std::abs(dx) == gRing || gRing == 0) ? 1 : 2 * gRing;
+            for (int dz = -gRing; dz <= gRing; dz += step)
+                for (int dy = -kBelow; dy <= kAbove; ++dy, --budget) {
+                    const Pos p{gCenter.x + dx, gCenter.y + dy, gCenter.z + dz};
+                    if (!gSkip.count(p) && nameAt(p) == gWanted) gFound.push_back({distanceToBlock(eye, p), p});
+                }
+        }
+        // Once something is found, finish two more rings in case a closer one sits there.
+        if (!gFound.empty() && gStopRing == kSearchRadius) gStopRing = std::min(gRing + 2, kSearchRadius);
+    }
+    if (gRing <= gStopRing) return 0;
+    if (gFound.empty()) return -1;
+
+    auto& found = gFound;
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    LOG("%zu %s nearby; block under you: %s", found.size(), gWanted.c_str(),
-        nameAt({feet.x, feet.y - 1, feet.z}).c_str());
+    LOG("%zu %s found within %d blocks", found.size(), gWanted.c_str(), gStopRing);
 
     auto solid = [](Pos p) { return !isPassable(nameAt(p)); };
     auto hazard = [](Pos p) { return isHazard(nameAt(p)); };
@@ -240,17 +262,21 @@ bool search(const float* eye) {
                 }
         std::sort(spots.begin(), spots.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         for (size_t k = 0; k < spots.size() && k < 3 && attempts < 12; ++k, ++attempts) {
-            gPath = findPath(feet, spots[k].second, solid, 3000, hazard);
+            gPath = findPath(feet, spots[k].second, solid, 20000, hazard);
             if (gPath.empty()) continue;
             gTarget = t;
             gStep = 0;
             gWalker.active = false;
             LOG("target %d %d %d, path of %zu steps", t.x, t.y, t.z, gPath.size());
-            return true;
+            return 1;
         }
         gSkip.insert(t);
     }
-    return false;
+    // None of these could be reached: keep looking farther out.
+    gFound.clear();
+    if (gStopRing >= kSearchRadius) return -1;
+    gStopRing = kSearchRadius;
+    return 0;
 }
 
 void release(const char* reason) {
@@ -292,15 +318,15 @@ void breakTick(uintptr_t actor, const float* eye, uintptr_t rotation) {
                    : std::fabs(dx) > std::fabs(dz)                                ? (dx > 0 ? 4 : 5)
                                                                                   : (dz > 0 ? 2 : 3);
     bool destroyed = false;
-    // Survival only adds progress while this byte is set (seen in continueDestroyBlock).
-    const uint8_t breaking = 1, idle = 0;
-    safeWrite(actor + 0xaa2, &breaking, 1);
     if (gBreakTicks == 0) {
         LOG("game mode table offset=0x%llx", static_cast<unsigned long long>(untag(table) - gGameStart));
+        LOG("calling start");
         const bool ok = reinterpret_cast<Start>(methods[2])(mode, &gTarget, face, &destroyed);
         LOG("start breaking: %d", ok);
     } else {
+        if (gBreakTicks < 3) LOG("calling continue");
         reinterpret_cast<Continue>(methods[4])(mode, &gTarget, face, eye, &destroyed);
+        if (gBreakTicks < 3) LOG("continue returned");
     }
     ++gBreakTicks;
 
@@ -309,23 +335,22 @@ void breakTick(uintptr_t actor, const float* eye, uintptr_t rotation) {
     readAt(mode + 0x24, progress);
     if (progress == 0 && gBreakTicks % 10 == 0 && nameAt(gTarget) == gWanted) {
         using Destroy = bool (*)(uintptr_t, const Pos*, uint8_t);
+        LOG("calling destroy");
         LOG("direct destroy: %d", reinterpret_cast<Destroy>(methods[3])(mode, &gTarget, face));
     }
 
     if (nameAt(gTarget) != gWanted) {
-        safeWrite(actor + 0xaa2, &idle, 1);
         reinterpret_cast<Stop>(methods[5])(mode, &gTarget);
         LOG("broke %d %d %d (total %d)", gTarget.x, gTarget.y, gTarget.z, ++gMined);
-        gMode = Mode::Search;
+        startSearch();
     } else if (gBreakTicks % 20 == 0) {
         uint8_t flag = 0;
         readAt(actor + 0xaa2, flag);
         LOG("breaking: progress=%.2f flag=%u", progress, flag);
         if (gBreakTicks >= 200) {
             reinterpret_cast<Stop>(methods[5])(mode, &gTarget);
-            safeWrite(actor + 0xaa2, &idle, 1);
             gSkip.insert(gTarget);
-            gMode = Mode::Search;
+            startSearch();
         }
     }
 }
@@ -349,7 +374,7 @@ void readCommand() {
         gWanted = std::strncmp(name, "minecraft:", 10) == 0 ? name + 10 : name;
         gSkip.clear();
         gMined = 0;
-        gMode = Mode::Search;
+        startSearch();
     }
 }
 
@@ -389,8 +414,9 @@ void botTick() {
     gNames.clear();  // block pointers can differ between worlds
 
     if (gMode == Mode::Search) {
-        if (!search(eye)) release("no reachable block found");
-        else gMode = Mode::Walk;
+        const int result = search(eye);
+        if (result < 0) release("no reachable block found");
+        else if (result > 0) gMode = Mode::Walk;
     } else if (gMode == Mode::Walk) {
         if (!gWalker.active) gWalker.start(gPath[gStep].x + 0.5f, gPath[gStep].z + 0.5f);
         const auto out = gWalker.tick(eye[0], eye[2]);
@@ -402,7 +428,7 @@ void botTick() {
         gHolding = false;
         if (std::strcmp(out.stopped, "arrived") != 0) {
             gSkip.insert(gTarget);
-            gMode = Mode::Search;
+            startSearch();
         } else if (++gStep >= gPath.size()) {
             gBreakTicks = 0;
             gMode = Mode::Break;
