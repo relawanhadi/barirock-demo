@@ -131,6 +131,16 @@ void logPlayer() {
     haveLast = true;
     LOG("actor=%p cat=0x%x pos=(%.2f %.2f %.2f) delta=(%.3f %.3f %.3f) measured=%.2f blocks/s",
         reinterpret_cast<void*>(gPlayer), category, v[0], v[1], v[2], v[6], v[7], v[8], moved);
+
+    // Unverified guesses from the usual Bedrock layout: hitbox at +0x238, rotation at +0x240.
+    uintptr_t boxPtr = 0, rotPtr = 0, vtable = 0;
+    float box[6]{}, rot[2]{};
+    if (safeRead(gPlayer + 0x238, &boxPtr, 8) && safeRead(boxPtr, box, sizeof(box)))
+        LOG("  box min=(%.2f %.2f %.2f) max=(%.2f %.2f %.2f)", box[0], box[1], box[2], box[3], box[4], box[5]);
+    if (safeRead(gPlayer + 0x240, &rotPtr, 8) && safeRead(rotPtr, rot, sizeof(rot)))
+        LOG("  rot=(%.1f %.1f)", rot[0], rot[1]);
+    if (safeRead(gPlayer, &vtable, 8))
+        LOG("  vtable offset=0x%llx", static_cast<unsigned long long>(untag(vtable) - gGameStart));
 }
 
 void updateDetour(void* self) {
