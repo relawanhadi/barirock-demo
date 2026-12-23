@@ -99,7 +99,6 @@ Walker gWalker;
 float gLeft = 0, gForward = 0;  // input currently being held
 bool gJump = false, gHolding = false;
 std::chrono::steady_clock::time_point gLastTick;
-int gWrites = 0, gOverwritten = 0;
 
 // Writes the held input into both input components. Jump is the only flag touched.
 void applyInput(uintptr_t actor, float left, float forward, bool jump) {
@@ -125,7 +124,6 @@ void applyInput(uintptr_t actor, float left, float forward, bool jump) {
 }
 
 constexpr uintptr_t kRegionGetterOffset = 0xf585cfc;    // BlockSource of an actor
-constexpr uintptr_t kGameModeVtableOffset = 0x13e45e28;
 constexpr uintptr_t kGameModeInPlayer = 0xa20;
 
 enum class Mode { Idle, Goto, Search, Walk, Break };
@@ -277,7 +275,7 @@ void hold(uintptr_t actor, const Walker::Output& out, float yaw, bool jump) {
 void breakTick(uintptr_t actor, const float* eye, uintptr_t rotation) {
     uintptr_t mode = 0, table = 0, owner = 0;
     if (!readAt(actor + kGameModeInPlayer, mode) || !readAt(mode, table) || !readAt(mode + 8, owner) ||
-        untag(table) - gGameStart != kGameModeVtableOffset || owner != actor) {
+        !inGame(table) || owner != actor) {  // survival and creative use different tables
         release("stopped: game mode not found");
         return;
     }
@@ -294,7 +292,11 @@ void breakTick(uintptr_t actor, const float* eye, uintptr_t rotation) {
                    : std::fabs(dx) > std::fabs(dz)                                ? (dx > 0 ? 4 : 5)
                                                                                   : (dz > 0 ? 2 : 3);
     bool destroyed = false;
+    // Survival only adds progress while this byte is set (seen in continueDestroyBlock).
+    const uint8_t breaking = 1, idle = 0;
+    safeWrite(actor + 0xaa2, &breaking, 1);
     if (gBreakTicks == 0) {
+        LOG("game mode table offset=0x%llx", static_cast<unsigned long long>(untag(table) - gGameStart));
         const bool ok = reinterpret_cast<Start>(methods[2])(mode, &gTarget, face, &destroyed);
         LOG("start breaking: %d", ok);
     } else {
@@ -302,18 +304,26 @@ void breakTick(uintptr_t actor, const float* eye, uintptr_t rotation) {
     }
     ++gBreakTicks;
 
+    // Creative never builds up progress, so destroy directly. In survival this is refused until done.
+    float progress = 0;
+    readAt(mode + 0x24, progress);
+    if (progress == 0 && gBreakTicks % 10 == 0 && nameAt(gTarget) == gWanted) {
+        using Destroy = bool (*)(uintptr_t, const Pos*, uint8_t);
+        LOG("direct destroy: %d", reinterpret_cast<Destroy>(methods[3])(mode, &gTarget, face));
+    }
+
     if (nameAt(gTarget) != gWanted) {
+        safeWrite(actor + 0xaa2, &idle, 1);
         reinterpret_cast<Stop>(methods[5])(mode, &gTarget);
         LOG("broke %d %d %d (total %d)", gTarget.x, gTarget.y, gTarget.z, ++gMined);
         gMode = Mode::Search;
     } else if (gBreakTicks % 20 == 0) {
-        float progress = 0;
         uint8_t flag = 0;
-        readAt(mode + 0x24, progress);
         readAt(actor + 0xaa2, flag);
         LOG("breaking: progress=%.2f flag=%u", progress, flag);
         if (gBreakTicks >= 200) {
             reinterpret_cast<Stop>(methods[5])(mode, &gTarget);
+            safeWrite(actor + 0xaa2, &idle, 1);
             gSkip.insert(gTarget);
             gMode = Mode::Search;
         }
